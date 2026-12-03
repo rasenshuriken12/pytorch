@@ -3,7 +3,7 @@
 import functools
 import logging
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, Generic, TYPE_CHECKING, TypeVar
 
@@ -22,7 +22,13 @@ from torch.distributed.fsdp._common_utils import collect_grad_tensors
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
 
 from ._fsdp_api import MixedPrecisionPolicy
-from ._fsdp_common import _cast_fp_tensor, _dynamo_disable, DDPMeshInfo, TrainingState
+from ._fsdp_common import (
+    _cast_fp_tensor,
+    _disable_functorch_if_active,
+    _dynamo_disable,
+    DDPMeshInfo,
+    TrainingState,
+)
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
 
 
@@ -132,13 +138,7 @@ class FSDPState(_State):
                 self._post_forward, prepend=False
             )
         else:
-            hook_handle = _register_group_forward_hooks(
-                modules,
-                self._pre_forward,
-                self._post_forward,
-                self._modules_to_run_forward,
-                self._cast_output_dtype,
-            )
+            hook_handle = _register_group_forward_hooks(modules, self)
             self._pre_forward_hook_handle = hook_handle
             self._post_forward_hook_handle = hook_handle
 
@@ -428,11 +428,10 @@ class FSDPState(_State):
                     "Expected manual backward finalization mode to be set"
                 )
             # Reset per-iteration state. With chunked loss, each standalone
-            # per-chunk call repopulates an inner state's
+            # per-chunk with-grad call repopulates an inner state's
             # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
-            # but the group post-hook never empties it because not all
-            # modules run; clear both here so the next iteration starts
-            # fresh.
+            # because the group post-hook does not auto-close while gradients
+            # are enabled; clear both here so the next iteration starts fresh.
             self._state_ctx.iter_forward_root = None
             for state in self._state_ctx.all_states:
                 state._modules_to_run_forward.clear()
@@ -458,6 +457,13 @@ class FSDPState(_State):
                 # gradient accumulation does not retain the buffer.
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
+
+    @_disable_functorch_if_active
+    def _reshard(self) -> None:
+        """See ``FSDPModule.reshard``."""
+        with _spmd_no_typecheck():
+            for fsdp_param_group in self._fsdp_param_groups:
+                fsdp_param_group._to_sharded()
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
         if self._is_root is None:
@@ -704,48 +710,46 @@ class RegisterPreBackwardFunction(torch.autograd.Function):
 
 def _register_group_forward_hooks(
     modules: Sequence[nn.Module],
-    pre_hook: Callable,
-    post_hook: Callable,
-    modules_to_run: set[nn.Module],
-    cast_output_dtype: Callable[[Any], Any],
+    state: FSDPState,
 ) -> _MultiHandle:
     """
-    Registers group forward pre and post-hooks. The pre-hook runs on every
-    module pre-forward; downstream state gating ensures one-shot work
-    (root setup, post_backward hook registration) fires once per group
-    pass. The post-hook runs on every module's post-forward: on the
-    partial path (group not yet complete) it applies only the
-    ``mp_policy.output_dtype`` cast so standalone per-module callers
-    observe the same output dtype semantics as the non-grouped case; on
-    the last module it runs the full ``post_hook`` (which reshards,
-    registers the pre-backward hook, and itself casts output_dtype). If
-    a module never runs forward, the post-hook does not fire for it and
-    ``_force_complete_incomplete_states`` finishes the group from the
-    root's post-forward.
+    Registers group forward pre and post-hooks. The pre-hook tracks which
+    modules in the group have yet to run; the post-hook applies only
+    ``mp_policy.output_dtype`` until the last module finishes (or the root's
+    post-forward calls ``_force_complete_incomplete_states``). When a grouped
+    module runs standalone outside a root forward with gradients disabled
+    (``iter_forward_root is state`` and ``not is_grad_enabled()`` -- e.g. eval
+    or RL logit computation), each call completes the group immediately instead
+    of leaving it in ``FORWARD``.
     """
     modules_set = set(modules)
+    modules_to_run = state._modules_to_run_forward
 
     @_dynamo_disable
-    @functools.wraps(pre_hook)
+    @functools.wraps(state._pre_forward)
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
         if len(modules_to_run) == 0:
             modules_to_run.update(modules_set)
-        return pre_hook(*args, **kwargs)
+        return state._pre_forward(*args, **kwargs)
 
     def get_wrapped_post_hook(module: nn.Module):
         @_dynamo_disable
-        @functools.wraps(post_hook)
+        @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            # Full path fires once, when this invocation completes the
-            # group. Otherwise apply only the output_dtype cast so every
-            # module in the group (including repeat invocations such as
-            # per-chunk standalone head calls) produces output in the
-            # mp_policy's output_dtype.
+            # Standalone no-grad call (e.g. eval / RL logit computation): no
+            # other module in the group will run, so complete the group now.
+            is_standalone_no_grad = (
+                state._state_ctx.iter_forward_root is state
+                and not torch.is_grad_enabled()
+            )
+            if is_standalone_no_grad:
+                modules_to_run.clear()
+                return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
                 if len(modules_to_run) == 0:
-                    return post_hook(hook_module, input, output)
-            return cast_output_dtype(output)
+                    return state._post_forward(hook_module, input, output)
+            return state._cast_output_dtype(output)
 
         return wrapped_post_hook
 

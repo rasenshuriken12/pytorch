@@ -674,7 +674,8 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                self._record_post_forward()
+                if torch.is_grad_enabled():
+                    self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
 

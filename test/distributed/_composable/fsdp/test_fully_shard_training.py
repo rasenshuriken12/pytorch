@@ -3829,6 +3829,176 @@ class TestFullyShardCudaGraph(FSDPTest):
                     self.assertEqual(graph_grad, ref_grad)
 
 
+class TestFullyShardModuleMethods(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    def test_standalone_grouped_forward_auto_completes(self):
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        model = ChunkedHeadModel(8, 16, tie=False)
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+        ref_model = copy.deepcopy(model)
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh)
+        with torch.no_grad():
+            hidden = model(torch.randint(16, (2, 4)), skip_head=True)
+            model.head(hidden)
+            model.head(hidden)
+        head_state = model.head._get_fsdp_state()
+        # Standalone no_grad grouped forward closes immediately without leaving
+        # FORWARD, iter_forward_root, or post_forward_order entries dangling;
+        # reshard_after_forward=False keeps params unsharded until reshard().
+        self.assertNotIsInstance(model.head.weight, DTensor)
+        self.assertFalse(head_state._modules_to_run_forward)
+        self.assertEqual(head_state._training_state, TrainingState.IDLE)
+        for group in head_state._fsdp_param_groups:
+            self.assertEqual(group._training_state, TrainingState.IDLE)
+            self.assertEqual(group._post_forward_indices, [])
+        self.assertEqual(head_state._comm_ctx.post_forward_order, [])
+        self.assertIsNone(head_state._state_ctx.iter_forward_root)
+        self.assertIsNone(head_state._comm_ctx.all_gather_state)
+        model.head.reshard()
+        self.assertIsInstance(model.head.weight, DTensor)
+        self.assertIsInstance(model.norm.weight, DTensor)
+        # Subsequent unshard and full forward+backward work cleanly.
+        model.head.unshard()
+        self.assertNotIsInstance(model.head.weight, DTensor)
+        model.head.reshard()
+        tokens = torch.arange(8).view(2, 4) + self.rank
+        model(tokens).sum().backward()
+        ref_model(tokens).sum().backward()
+        for (_, param), ref_param in zip(
+            model.named_parameters(), ref_model.parameters()
+        ):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+    def test_reshard_mid_root_forward_preserves_iter_forward_root(self):
+        # Explicit reshard() on the root during its own forward must reshard
+        # unconditionally (even with reshard_after_forward=False on root) and
+        # must not wipe iter_forward_root or skip _force_complete_incomplete_states.
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        saw_sharded_mid_forward = False
+
+        class _ReshardMidForwardModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(16, 8)
+                self.norm = nn.LayerNorm(8)
+                self.head = nn.Linear(8, 16)
+
+            def forward(self, tokens):
+                nonlocal saw_sharded_mid_forward
+                h = self.embed(tokens)
+                if isinstance(self, FSDPModule):
+                    self.reshard()
+                    saw_sharded_mid_forward = isinstance(self.embed.weight, DTensor)
+                return self.norm(h)
+
+        model = _ReshardMidForwardModel()
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        with torch.no_grad():
+            model(torch.arange(8).view(2, 4))
+        self.assertTrue(saw_sharded_mid_forward)
+        head_state = model.head._get_fsdp_state()
+        self.assertIsNone(head_state._state_ctx.iter_forward_root)
+        self.assertFalse(head_state._modules_to_run_forward)
+        self.assertEqual(head_state._training_state, TrainingState.IDLE)
+        self.assertIsInstance(model.head.weight, DTensor)
+        # Also verify mid-forward reshard() followed by backward produces exact grads.
+        ref_model = _ReshardMidForwardModel()
+        with torch.no_grad():
+            for p in ref_model.parameters():
+                dist.broadcast(p, src=0)
+        grad_model = copy.deepcopy(ref_model)
+        fully_shard(
+            [grad_model.norm, grad_model.head], mesh=mesh, reshard_after_forward=True
+        )
+        fully_shard(grad_model, mesh=mesh)
+        tokens = torch.arange(8).view(2, 4) + self.rank
+        grad_model(tokens).sum().backward()
+        ref_model(tokens).sum().backward()
+        for (_, param), ref_param in zip(
+            grad_model.named_parameters(), ref_model.parameters()
+        ):
+            if ref_param.grad is None:
+                self.assertIsNone(param.grad)
+                continue
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+    def test_with_grad_standalone_grouped_backward_preserves_outer_state(self):
+        # With-grad standalone grouped forward stays on the partial path so
+        # per-chunk backwards do not fire the root post-backward callback,
+        # reshard untouched decoder layers, or wipe post_forward_order.
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        model = ChunkedHeadModel(8, 16, tie=False)
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+        ref_model = copy.deepcopy(model)
+        fully_shard(model.body, mesh=mesh, reshard_after_forward=False)
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh)
+        tokens = torch.arange(8).view(2, 4) + self.rank
+        hidden = model(tokens, skip_head=True)
+        body_group = model.body._get_fsdp_state()._fsdp_param_group
+        comm_ctx = model.head._get_fsdp_state()._comm_ctx
+        pf_len_before = len(comm_ctx.post_forward_order)
+        self.assertGreater(pf_len_before, 0)
+        self.assertTrue(body_group.is_unsharded)
+        chunk = hidden.detach().requires_grad_()
+        model.head(chunk).sum().backward()
+        # Outer decoder stays unsharded and post_forward_order stays intact.
+        self.assertTrue(body_group.is_unsharded)
+        self.assertEqual(len(comm_ctx.post_forward_order), pf_len_before)
+        hidden.backward(chunk.grad)
+        ref_model(tokens).sum().backward()
+        for (_, param), ref_param in zip(
+            model.named_parameters(), ref_model.parameters()
+        ):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+    def test_grouped_reentrant_activation_checkpointing(self):
+        # Reentrant AC recomputation runs with iter_forward_root=None and
+        # is_bw()=True; grouped forward must not prematurely auto-close.
+        mesh = init_device_mesh("cpu", (self.world_size,))
+
+        class _ReentrantACGroupedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin1 = nn.Linear(8, 8)
+                self.lin2 = nn.Linear(8, 8)
+
+            def forward(self, x):
+                return torch.utils.checkpoint.checkpoint(
+                    lambda t: self.lin2(self.lin1(t).relu()),
+                    x,
+                    use_reentrant=True,
+                )
+
+        model = _ReentrantACGroupedModel()
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+        ref_model = copy.deepcopy(model)
+        fully_shard([model.lin1, model.lin2], mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        x = torch.randn(4, 8, requires_grad=True)
+        model(x).sum().backward()
+        ref_model(x).sum().backward()
+        for (_, param), ref_param in zip(
+            model.named_parameters(), ref_model.parameters()
+        ):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
 instantiate_parametrized_tests(TestFullyShardNDTraining)
 
