@@ -173,6 +173,12 @@ def fully_shard(
       both apply per module in the group — every invocation (including
       each standalone per-chunk call) casts its inputs to ``param_dtype``
       and its output to ``output_dtype``.
+    - Standalone calls to a subset of grouped modules outside a root forward
+      with gradients disabled (e.g. ``torch.no_grad()`` eval or RL logit
+      computation) complete immediately, resetting the group to ``IDLE`` and
+      releasing deferred all-gather state; with-grad standalone calls keep the
+      deferred partial-group path so per-chunk backwards do not prematurely
+      trigger the root post-backward callback.
 
     .. note::
        If ``forward()`` or ``backward()`` raises, FSDP's per-iteration
@@ -379,9 +385,7 @@ class FSDPModule:
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
         """
-        state = self._get_fsdp_state()
-        for fsdp_param_group in state._fsdp_param_groups:
-            fsdp_param_group.reshard()
+        self._get_fsdp_state()._reshard()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
