@@ -10,9 +10,17 @@ from collections.abc import Sequence
 from typing import Any
 
 from torch._ops import OpOverload
-from torch.distributed.tensor._dtensor_spec import TensorMeta
-from torch.distributed.tensor._op_schema import ArgsType, KwargsType, RuntimeSchemaInfo
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+from torch.distributed.tensor._op_schema import (
+    ArgsType,
+    KwargsType,
+    OpSchema,
+    RuntimeSchemaInfo,
+)
 from torch.distributed.tensor._ops.single_dim_strategy import (
+    _BASE_OP_ONLY_FULL_MESH_FILTERS,
+    _FullMeshStrategyFilter,
     _get_overload_packet,
     _get_packet_overload,
     _normalize_schema_type,
@@ -138,40 +146,95 @@ def _count_tensor_meta_values(value: object) -> int:
 
 
 def _clone_schema_info(
-    schema_info: RuntimeSchemaInfo | None, *, needs_pytree: bool | None = None
+    schema_info: RuntimeSchemaInfo | None,
+    *,
+    needs_pytree: bool | None = None,
+    extra_static_kwargkey: Sequence[str] = (),
 ) -> RuntimeSchemaInfo | None:
     """Copy schema cache metadata, optionally overriding pytree flattening.
 
     Auto-registered variants should inherit the base op cache behavior unless
-    their argument structure changes, as foreach does with Tensor lists.
+    their argument structure changes, as foreach does with Tensor lists, or
+    out variants do with their output kwargs (whose placements decide the
+    output placement, so they must be part of the cache key).
     """
     if schema_info is None:
-        if needs_pytree is None:
+        if needs_pytree is None and not extra_static_kwargkey:
             return None
-        return RuntimeSchemaInfo(needs_pytree=needs_pytree)
+        schema_info = RuntimeSchemaInfo()
 
+    static_kwargkey = list(schema_info.static_kwargkey or []) + [
+        key
+        for key in extra_static_kwargkey
+        if key not in (schema_info.static_kwargkey or [])
+    ]
     return RuntimeSchemaInfo(
         static_argnum=schema_info.static_argnum,
-        static_kwargkey=(
-            list(schema_info.static_kwargkey)
-            if schema_info.static_kwargkey is not None
-            else None
-        ),
+        static_kwargkey=static_kwargkey or None,
         needs_pytree=schema_info.needs_pytree if needs_pytree is None else needs_pytree,
     )
 
 
+def _adapt_full_mesh_strategy_filter(
+    full_mesh_strategy_filter: _FullMeshStrategyFilter | None,
+    base_op: OpOverload,
+    out_op: OpOverload | None = None,
+    output_arg_names: tuple[str, ...] = (),
+) -> _FullMeshStrategyFilter | None:
+    """Present a variant's candidates to the base op's filter as base-op calls.
+
+    Filters are written for their base op: some check ``op_schema.op`` or read
+    args by position. For an out variant, the out args are stripped from the
+    schema and the trailing out-arg input specs (one per output, appended by
+    ``_make_out_variant_strategy_fn``) are dropped, so the filter sees the same
+    inputs as for the base op. Filters in _BASE_OP_ONLY_FULL_MESH_FILTERS are
+    not inherited.
+    """
+    if (
+        full_mesh_strategy_filter is None
+        or full_mesh_strategy_filter in _BASE_OP_ONLY_FULL_MESH_FILTERS
+    ):
+        return None
+    base_filter = full_mesh_strategy_filter
+    num_out_specs = _schema_tensor_output_count(base_op) if out_op is not None else 0
+    output_arg_name_set = set(output_arg_names)
+
+    def adapted(
+        mesh: DeviceMesh,
+        op_schema: OpSchema,
+        input_specs: list[DTensorSpec],
+        output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+    ) -> bool:
+        args_schema, kwargs_schema = op_schema.args_schema, op_schema.kwargs_schema
+        if out_op is not None:
+            args_schema, kwargs_schema = _strip_output_args_for_base_call(
+                out_op, output_arg_name_set, args_schema, kwargs_schema
+            )
+            input_specs = input_specs[: len(input_specs) - num_out_specs]
+        base_schema = OpSchema(
+            base_op, args_schema, kwargs_schema, schema_info=op_schema.schema_info
+        )
+        return base_filter(mesh, base_schema, input_specs, output_specs)
+
+    return adapted
+
+
 def _clone_strategy_info(
-    info: _SingleDimStrategyInfo, func: _SingleDimStrategyFunc
+    info: _SingleDimStrategyInfo,
+    func: _SingleDimStrategyFunc,
+    full_mesh_strategy_filter: _FullMeshStrategyFilter | None = None,
 ) -> _SingleDimStrategyInfo:
     """Copy strategy options while replacing the underlying strategy function.
 
     Variant wrappers must preserve base-op flags such as uneven sharding support.
+    The base op's full-mesh filter is not copied as is (it may depend on the
+    base op's schema); callers pass one adapted to the variant.
     """
     return _SingleDimStrategyInfo(
         func=func,
         allow_unbacked_sharding=info.allow_unbacked_sharding,
         allow_uneven_sharding=info.allow_uneven_sharding,
+        full_mesh_strategy_filter=full_mesh_strategy_filter,
         different_mesh_args=(
             list(info.different_mesh_args)
             if info.different_mesh_args is not None
@@ -530,7 +593,11 @@ def auto_register_op_variants() -> None:
             propagator.register_single_dim_op_strategy(
                 inplace_op,
                 _clone_strategy_info(
-                    info, _make_same_schema_variant_strategy_fn(info.func, base_op)
+                    info,
+                    _make_same_schema_variant_strategy_fn(info.func, base_op),
+                    _adapt_full_mesh_strategy_filter(
+                        info.full_mesh_strategy_filter, base_op
+                    ),
                 ),
                 _clone_schema_info(base_schema_info),
             )
@@ -547,8 +614,16 @@ def auto_register_op_variants() -> None:
                     _make_out_variant_strategy_fn(
                         info.func, base_op, out_op, output_arg_names
                     ),
+                    _adapt_full_mesh_strategy_filter(
+                        info.full_mesh_strategy_filter,
+                        base_op,
+                        out_op,
+                        tuple(output_arg_names),
+                    ),
                 ),
-                _clone_schema_info(base_schema_info),
+                _clone_schema_info(
+                    base_schema_info, extra_static_kwargkey=output_arg_names
+                ),
             )
             already_registered.add(out_op)
 
@@ -557,6 +632,9 @@ def auto_register_op_variants() -> None:
                 continue
             propagator.register_single_dim_op_strategy(
                 functional_op,
+                # Functional variants return extra outputs (the updated
+                # mutable inputs) that a base-op filter cannot interpret, so
+                # they do not inherit it.
                 _clone_strategy_info(
                     info, _make_functional_variant_strategy_fn(info.func, base_op)
                 ),
